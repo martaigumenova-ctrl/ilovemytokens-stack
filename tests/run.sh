@@ -81,10 +81,15 @@ expect "no duplicate kit hooks" jq -e '[.hooks.Stop[].hooks[].command | select(c
 
 # yours files survive an update
 printf '| `orders` | backend | Orders | `backend/src/main/java/shop/orders/` | `docs/ARCHITECTURE.md` |\n' >>.agents/features.md
-echo 'echo changed' >>.agents/scripts/welcome.sh
+cp .agents/scripts/welcome.sh w.tmp; echo 'echo changed' >>.agents/scripts/welcome.sh
 "$KIT/install.sh" update "$R" >/dev/null
 expect "features.md kept on update" grep -q '`orders`' .agents/features.md
-expect "kit-owned script restored on update" bash -c '! grep -q "echo changed" .agents/scripts/welcome.sh'
+expect "an edited kit script is kept on update" grep -q "echo changed" .agents/scripts/welcome.sh
+expect "the kit version goes next to it as .kit-new" cmp -s w.tmp .agents/scripts/welcome.sh.kit-new
+expect "doctor names the pending .kit-new" bash -c '"$0" doctor "$1" | grep -q "kit-new"' "$KIT/install.sh" "$R"
+mv w.tmp .agents/scripts/welcome.sh; rm -f .agents/scripts/welcome.sh.kit-new
+"$KIT/install.sh" update "$R" >/dev/null
+expect "an unedited kit script is updated silently" bash -c '! test -e .agents/scripts/welcome.sh.kit-new'
 
 # scripts
 mkdir -p backend/src/main/java/shop/orders && echo 'class A {}' >backend/src/main/java/shop/orders/A.java
@@ -96,6 +101,9 @@ expect "welcome scoped to frontend hides it" bash -c '! .agents/scripts/welcome.
 expect "welcome picks the area from the folder" bash -c 'cd frontend && ../.agents/scripts/welcome.sh | head -1 | grep -q "shop frontend"'
 expect "git-context shows migrations" bash -c '.agents/scripts/git-context.sh | grep -q "migrations changed"'
 echo 'x' >>frontend/src/app.ts
+# no npm install in the test: stand in for prettier
+jq '.scripts["format:check"] = "echo formatted"' frontend/package.json >p.tmp && mv p.tmp frontend/package.json
+expect "verify runs the compound npm verify" grep -qx 'VERIFY_frontend="verify=npm run verify"' .agents/config.env
 expect "verify --changed passes" .agents/scripts/verify.sh --changed
 jq '.scripts.lint = "exit 3"' frontend/package.json >p.tmp && mv p.tmp frontend/package.json
 expect_not "verify --changed fails on a failing step" .agents/scripts/verify.sh --changed
@@ -158,6 +166,60 @@ cp client/.husky/pre-commit h.tmp; "$KIT/install.sh" apply "$M" >/dev/null
 expect "owner hook is not duplicated" cmp -s h.tmp client/.husky/pre-commit; rm -f h.tmp
 git config core.hooksPath client/.husky/_
 expect "doctor passes for two JS areas" "$KIT/install.sh" doctor "$M"
+cd "$R"
+
+# an existing JS setup (like confighub-base): adapt to it, add nothing it already has, remove nothing
+E="$T/existing"; mkdir -p "$E/.husky" "$E/.agents" && cd "$E"
+git init -q . && git config user.email t@t && git config user.name Tester
+cat >package.json <<'JSON'
+{"name":"e","scripts":{"lint":"eslint src && tsc","check-types":"tsc","test":"jest --watchAll","test:once":"jest","test:e2e":"playwright test","prepare":"husky install"},
+ "devDependencies":{"jest":"^29","@testing-library/react":"^14","typescript":"^5","husky":"^8"}}
+JSON
+echo '{}' >tsconfig.json; echo '{}' >.eslintrc; echo '{}' >.prettierrc
+printf 'npx lint-staged\n' >.husky/pre-commit
+printf '# Project structure\n' >.agents/project-structure.md
+printf '# Rules\n\nRun `npm run check-types` before you finish.\n' >AGENTS.md
+mkdir -p .claude/commands && echo 'my command' >.claude/commands/mine.md
+git add -A && git commit -qm init
+cp package.json pkg.orig; cp .husky/pre-commit hook.orig; cp AGENTS.md agents.orig
+"$KIT/install.sh" detect "$E" >/dev/null
+jq '.contextGuard.limit = 1000' .agents/answers.json >a.tmp && mv a.tmp .agents/answers.json
+expect "existing: test script is the one-shot one, not watch mode" jq -e '.areas[0].testScript == "test:once"' .agents/answers.json
+expect "existing: no duplicate tsc step when lint runs tsc" bash -c '! jq -r ".areas[0].verify" .agents/answers.json | grep -q tsc'
+expect "existing: e2e step only in the ci profile" jq -e '.areas[0].verify | contains("test:e2e@ci=npm run test:e2e")' .agents/answers.json
+expect "existing: docs in .agents/*.md are found" jq -e '[.docs[].path] | index(".agents/project-structure.md")' .agents/answers.json
+out=$("$KIT/install.sh" apply "$E")
+expect "existing: verify added from what exists" jq -e '.scripts.verify == "npm run lint && npm run test:once"' package.json
+expect "existing: no script removed or changed" jq -e --slurpfile o pkg.orig '.scripts as $n | $o[0].scripts | to_entries | all(.value == $n[.key])' package.json
+expect "existing: no eslint, prettier or husky added" bash -c '! test -e eslint.config.mjs && ! test -e .prettierrc.json && jq -e "(.devDependencies | keys) == [\"@testing-library/react\",\"husky\",\"jest\",\"typescript\"]" package.json'
+expect "existing: your husky hook is unchanged" cmp -s hook.orig .husky/pre-commit
+expect "existing: the hook change is suggested with a reason" bash -c 'printf "%s" "$0" | grep -q "pre-commit does not run verify"' "$out"
+expect "existing: a prose instruction gets a script suggestion" bash -c 'printf "%s" "$0" | grep -q "npm run check-types"' "$out"
+expect "existing: AGENTS.md text kept, block appended" bash -c 'head -c "$(wc -c <agents.orig)" AGENTS.md | cmp -s - agents.orig'
+expect "existing: your own command folder keeps your command" grep -q 'my command' .claude/commands/mine.md
+expect "existing: kit commands added next to yours" test -f .claude/commands/handoff.md
+# an existing verify is extended with what it lacks, never replaced
+jq '.scripts.verify = "npm run lint"' package.json >p.tmp && mv p.tmp package.json
+"$KIT/install.sh" apply "$E" >/dev/null
+expect "existing: verify extended, not replaced" jq -e '.scripts.verify == "npm run lint && npm run test:once"' package.json
+cp package.json p2.tmp; "$KIT/install.sh" apply "$E" >/dev/null
+expect "existing: extending verify is idempotent" cmp -s p2.tmp package.json
+cd "$R"
+
+# test environments: profiles and needs
+V="$T/envs"; mkdir -p "$V" && cd "$V"
+git init -q . && git config user.email t@t && git config user.name Tester
+echo '<project/>' >pom.xml && git add -A && git commit -qm init
+"$KIT/install.sh" detect "$V" >/dev/null
+jq '.contextGuard.limit = 1000 | .areas[0].verify = "unit=echo unit;e2e@ci=echo e2e;db?NO_SUCH_VAR_XYZ=echo db"' .agents/answers.json >a.tmp && mv a.tmp .agents/answers.json
+"$KIT/install.sh" apply "$V" >/dev/null
+a=$(jq -r '.areas[0].name' .agents/answers.json)
+expect "env: local run skips the ci step and says why" bash -c '.agents/scripts/verify.sh "$0" --profile local | grep -q "SKIP .*e2e (runs only in the ci profile"' "$a"
+expect "env: a missing variable skips the step and says why" bash -c '.agents/scripts/verify.sh "$0" | grep -q "SKIP .*db (needs: NO_SUCH_VAR_XYZ"' "$a"
+expect "env: a skip is reported as an incomplete verification" bash -c '.agents/scripts/verify.sh "$0" | grep -q "NOT complete"' "$a"
+expect "env: the ci profile runs the ci step" bash -c '.agents/scripts/verify.sh "$0" --profile ci | grep -q "PASS .*:e2e"' "$a"
+expect "env: CI=1 selects the ci profile" bash -c 'CI=1 .agents/scripts/verify.sh "$0" | grep -q "PASS .*:e2e"' "$a"
+expect "env: a set variable runs the step" bash -c 'NO_SUCH_VAR_XYZ=1 .agents/scripts/verify.sh "$0" | grep -q "PASS .*:db"' "$a"
 cd "$R"
 
 # a branch with more than 40 commits ahead of its base must not trip pipefail (SIGPIPE from head)

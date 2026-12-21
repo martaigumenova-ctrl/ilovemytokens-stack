@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Run the verification steps of an area, or of every area with changed files.
 #
-# Usage: verify.sh <area> [--check]
-#        verify.sh --changed [--check]
+# Usage: verify.sh <area> [--check] [--profile local|ci]
+#        verify.sh --changed [--check] [--profile local|ci]
 #   Steps come from VERIFY_<area> in .agents/config.env ("name=command;name=command").
 #   Each step runs in the area folder. Stops at the first failure, prints the tail
 #   of its log, and exits 1. --check uses VERIFY_<area>_CHECK when it is set, so
 #   no file changes. --changed prints nothing and exits 0 when no area changed.
+#
+#   Environments. A step label can say where the step runs and what it needs:
+#     name@ci=cmd              runs only in the ci profile (name@local: only locally)
+#     name?docker+DB_URL=cmd   runs only when `docker` is on the PATH and DB_URL is set
+#     name@ci?DB_URL=cmd       both
+#   A step that cannot run here is reported as SKIP with the reason. It is not a
+#   failure, and the final line then says the verification was not complete.
+#   The profile is --profile, else $VERIFY_PROFILE, else ci when $CI is set, else local.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -16,8 +24,14 @@ cd "$ROOT"
 
 check=0
 target=""
+profile="${VERIFY_PROFILE:-}"
+[ -n "$profile" ] || { [ -n "${CI:-}" ] && profile=ci || profile=local; }
+skipped=0
+expect_profile=0
 for arg in "$@"; do
+	if [ "$expect_profile" = 1 ]; then profile="$arg"; expect_profile=0; continue; fi
 	case "$arg" in
+	--profile) expect_profile=1 ;;
 	--check) check=1 ;;
 	--changed) target="--changed" ;;
 	-h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
@@ -42,6 +56,28 @@ run_area() {
 	for step in "${list[@]}"; do
 		label="${step%%=*}"
 		cmd="${step#*=}"
+		local full="$label" prof="" needs="" n missing=""
+		label="${full%%[@?]*}"
+		case "$full" in *@*) prof="${full#*@}"; prof="${prof%%\?*}" ;; esac
+		case "$full" in *\?*) needs="${full#*\?}" ;; esac
+		if [ -n "$prof" ] && [ "$prof" != "$profile" ]; then
+			echo "SKIP $name:$label (runs only in the $prof profile; this run is $profile. Run: verify.sh $name --profile $prof)"
+			skipped=$((skipped + 1)); continue
+		fi
+		if [ -n "$needs" ]; then
+			IFS='+' read -ra need_list <<<"$needs"
+			for n in "${need_list[@]}"; do
+				if [[ "$n" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+					[ -n "${!n:-}" ] || missing="$missing $n (environment variable not set)"
+				else
+					command -v "$n" >/dev/null 2>&1 || missing="$missing $n (command not found)"
+				fi
+			done
+			if [ -n "$missing" ]; then
+				echo "SKIP $name:$label (needs:$missing. Set it up, or run this step where it exists)"
+				skipped=$((skipped + 1)); continue
+			fi
+		fi
 		log=$(mktemp)
 		if (cd "$ROOT/$path" && bash -c "$cmd") >"$log" 2>&1; then
 			echo "PASS $name:$label"
@@ -63,8 +99,8 @@ if [ "$target" = "--changed" ]; then
 		run_area "$name"
 		ran=1
 	done
-	[ "$ran" = 0 ] || echo "OK all changed areas passed"
+	[ "$ran" = 0 ] || echo "OK all changed areas passed$([ "$skipped" = 0 ] || echo " ($skipped step(s) skipped: the verification is NOT complete)")"
 else
 	run_area "$target"
-	echo "OK $target passed"
+	echo "OK $target passed$([ "$skipped" = 0 ] || echo " ($skipped step(s) skipped: the verification is NOT complete)")"
 fi

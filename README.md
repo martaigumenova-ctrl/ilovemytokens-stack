@@ -11,6 +11,15 @@ Drop-in tooling that adapts a repository to work with coding agents (Claude Code
 - **Fewer wrong guesses.** On a new task the agent offers to say first what it understood, its plan and its open questions.
 - **One setup for every agent and every repo layout.** One project or several areas in one repo (frontend, backend, services).
 
+## The rule: adapt, never break
+
+- **Found it: adapt to it.** An existing config, script, hook, doc or agent setup is used as it is. Nothing of yours is deleted, overwritten or rewritten.
+- **Missing: add it.** What the repo lacks is added, so the agent can work with it from the first session.
+- **Unclear: ask.** When the kit cannot tell from the files (for example which script runs all tests once), `detect` writes the question to `questions` in `answers.json` and `/setup-agents` asks it, with the `/restate` format: what was understood, what is not clear, the assumption.
+- **Better as a script: suggest it.** An instruction in prose ("run `npm run check-types` before you finish") is listed as a suggestion to move into a script. The installer never applies a suggestion itself.
+
+Every warning says what was kept and why. A file of yours that the kit would also write stays as it is; the kit's version is saved next to it as `<file>.kit-new`.
+
 ## Install in your project
 
 ### With your agent (recommended)
@@ -43,7 +52,7 @@ git clone https://github.com/godoxyfair/ilovemytokens-stack "${TMPDIR:-/tmp}/ilo
 Then do these steps. `doctor` reports a failure until you finish steps 1 and 2:
 
 1. Set `CONTEXT_LIMIT` in `<your repo>/.agents/config.env` if `doctor` asks for it.
-2. For a JavaScript area, run `install` and `run format` once with your package manager (`npm install && npm run format`, or the `yarn` or `pnpm` equivalent). If `npm install` fails with `ERESOLVE`, use `npm install --legacy-peer-deps`. `apply` adds eslint, prettier and a husky pre-commit there, and does not run npm.
+2. For a JavaScript area where `apply` added packages, run `install` once with your package manager (`npm install`, or the `yarn` or `pnpm` equivalent), then `run format` if it added prettier. If `npm install` fails with `ERESOLVE`, use `npm install --legacy-peer-deps`. `apply` does not run npm. When the area already has eslint, prettier or husky, nothing is added and there is nothing to install.
 3. Commit `.agents/`, `AGENTS.md` and the tool folders.
 4. Open your agent in the repo. You see the welcome.
 
@@ -71,8 +80,9 @@ Every command, script, hook and setting is in the [command reference](docs/comma
 | `/feature <key>` | Entry files, docs, author and last changes of a feature, read from git. |
 | `/handoff`, `/resume` | Save the state of a task and continue it in another session. |
 | `log.sh` | Per-task log of decisions, misunderstandings and corrections. Suggests a script when the agent improvises the same operation twice. |
-| `verify.sh` | Runs the verification steps of each area. A Stop hook runs it for the areas with changed files and sends a failure back to the agent. |
-| JS lint tooling | For each JavaScript area (`lintTooling` in `answers.json`, default true) `apply` adds what is missing: eslint and prettier configs, a husky `pre-commit` that runs `npm run verify`, and the `verify`, `lint`, `format`, `prepare` scripts and dev dependencies. Existing configs and scripts are kept. Then run `npm install && npm run format` in the area. `doctor` checks it. |
+| `verify.sh` | Runs the verification steps of each area. A Stop hook runs it for the areas with changed files and sends a failure back to the agent, so the agent never says "done" on a failing check. Steps can be limited to a profile (`local`, `ci`) or need a tool or variable; a step that cannot run here is reported as `SKIP` with the reason, and the result says the verification is not complete. |
+| `npm run verify` | For a JavaScript area the single entry point. `apply` builds it from your own scripts by meaning: format check, lint, type check, and the test script that runs every test once (`test:once`, `test:run`, `test`, `test:ci`; never a watch mode). An existing `verify` is extended with what it lacks; nothing in it is removed. No `tsc` step is added when lint already runs `tsc`. End-to-end scripts (`test:e2e`, `cypress`, `playwright`) run only in the `ci` profile. |
+| JS lint tooling | For each JavaScript area without eslint, prettier or husky (`lintTooling` in `answers.json`, default true) `apply` adds the missing one: config, dev dependency, scripts, and a husky `pre-commit` that runs `npm run verify`. When the area already has them, nothing is added and the installer only suggests, for example adding `npm run verify` to your own pre-commit. `doctor` checks it. |
 | Git pre-commit | Areas husky does not cover (any non-JavaScript area, or a JavaScript one with `lintTooling: false`) get a pre-commit that runs `verify.sh <area> --check` when the area has staged changes. It goes into the husky hook when there is one, else into `.git/hooks/pre-commit`. An existing hook is never replaced: the installer prints the line to add. |
 | `/technical-writing` | Writing standard for docs, tickets, PRs and commits. |
 
@@ -83,10 +93,10 @@ Everything deterministic is a script. The agent only does what needs judgment.
 | In `<repo>/.agents/` | Owner | On update |
 |---|---|---|
 | `config.env`, `features.md`, `answers.json` | repo | Kept. |
-| `commands/`, `scripts/`, `hooks/`, `README.md` | kit | Replaced. |
+| `commands/`, `scripts/`, `hooks/`, `README.md` | kit | Updated when you have not edited them. An edited file is kept; the new version goes to `<file>.kit-new`. `.kit-manifest` holds the checksums that tell the two apart. |
 | `logs/` | generated | Kept. |
 
-Outside `.agents/`, the installer merges hooks into `.claude/settings.json` (your own hooks and permissions stay), adds a managed block to `AGENTS.md`, writes `.opencode/plugins/*.js` and a Kiro agent in `.kiro/agents/`. It never deletes a file.
+Outside `.agents/`, the installer merges hooks into `.claude/settings.json` (your own hooks and permissions stay), adds a managed block to `AGENTS.md`, writes `.opencode/plugins/*.js` and a Kiro agent in `.kiro/agents/`. It never deletes a file and never overwrites one you edited.
 
 Update the repo later with `./install.sh update <repo>`. Use `--copy-links` on Windows, where symlinks can break.
 
