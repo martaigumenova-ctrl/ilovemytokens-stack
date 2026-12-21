@@ -11,6 +11,8 @@
 #   Environments. A step label can say where the step runs and what it needs:
 #     name@ci=cmd              runs only in the ci profile (name@local: only locally)
 #     name?docker+DB_URL=cmd   runs only when `docker` is on the PATH and DB_URL is set
+#     name?docker|podman=cmd   `|` means any of them. docker and podman count only when
+#                              `<tool> info` answers (the daemon or machine is running)
 #     name@ci?DB_URL=cmd       both
 #   A step that cannot run here is reported as SKIP with the reason. It is not a
 #   failure, and the final line then says the verification was not complete.
@@ -67,10 +69,17 @@ run_area() {
 		if [ -n "$needs" ]; then
 			IFS='+' read -ra need_list <<<"$needs"
 			for n in "${need_list[@]}"; do
-				if [[ "$n" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
-					[ -n "${!n:-}" ] || missing="$missing $n (environment variable not set)"
-				else
-					command -v "$n" >/dev/null 2>&1 || missing="$missing $n (command not found)"
+				local alt ok=0
+				IFS='|' read -ra alts <<<"$n"
+				for alt in "${alts[@]}"; do
+					if [[ "$alt" =~ ^[A-Z][A-Z0-9_]*$ ]]; then [ -n "${!alt:-}" ] && ok=1
+					elif [ "$alt" = docker ] || [ "$alt" = podman ]; then
+						# a container runtime counts only when it answers, not when it is merely installed
+						command -v "$alt" >/dev/null 2>&1 && "$alt" info >/dev/null 2>&1 && ok=1
+					else command -v "$alt" >/dev/null 2>&1 && ok=1; fi
+				done
+				if [ "$ok" = 0 ]; then
+					if [[ "$n" =~ ^[A-Z][A-Z0-9_|]*$ ]]; then missing="$missing $n (environment variable not set)"; else missing="$missing $n (not found, or not running)"; fi
 				fi
 			done
 			if [ -n "$missing" ]; then
@@ -95,7 +104,8 @@ if [ "$target" = "--changed" ]; then
 	ran=0
 	for name in $(area_names); do
 		path=$(area_path "$name")
-		[ -n "$(git status --porcelain -- "$path" 2>/dev/null)" ] || continue
+		# agent tooling files (.claude, .kiro, .opencode, .agents) are not code: they do not trigger verification
+		[ -n "$(git status --porcelain -- "$path" ":(exclude)$path/.claude" ":(exclude)$path/.kiro" ":(exclude)$path/.opencode" ":(exclude)$path/.agents" ":(exclude).claude" ":(exclude).kiro" ":(exclude).opencode" ":(exclude).agents" 2>/dev/null)" ] || continue
 		run_area "$name"
 		ran=1
 	done

@@ -98,6 +98,8 @@ Everything deterministic is a script. The agent only does what needs judgment.
 
 Outside `.agents/`, the installer merges hooks into `.claude/settings.json` (your own hooks and permissions stay), adds a managed block to `AGENTS.md`, writes `.opencode/plugins/*.js` and a Kiro agent in `.kiro/agents/`. It never deletes a file and never overwrites one you edited.
 
+A repo with its own older agent setup keeps it: every file of the kit that would replace one of yours waits as `*.kit-new`. `./install.sh adopt <repo>` lists them with the size of each difference; `adopt <repo> <file> --yes` (or `--all --yes`) takes the kit's version and keeps yours as `<file>.pre-kit`.
+
 Update the repo later with `./install.sh update <repo>`. Use `--copy-links` on Windows, where symlinks can break.
 
 ## Tests

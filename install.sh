@@ -7,6 +7,7 @@
 #   install.sh apply  <repo> [--answers FILE] [--dry-run] [--copy-links] [--regen-config]
 #   install.sh update <repo> [--dry-run] [--copy-links]    apply again from <repo>/.agents/answers.json
 #   install.sh doctor <repo>                check that the installed tooling runs
+#   install.sh adopt  <repo> [<file>...|--all] [--yes]   take the kit's version of files kept as *.kit-new
 #
 #   The kit owns commands/, scripts/, hooks/ and README.md in <repo>/.agents/. apply and update
 #   replace them. config.env, features.md and answers.json are yours: they are created once and
@@ -162,7 +163,19 @@ steps_for() {
 	gradle)
 		if [ -x "$d/gradlew" ]; then out="build=./gradlew check"; else out="build=gradle check"; fi
 		;;
-	go) out="vet=go vet ./...;test=go test ./..." ;;
+	go)
+		out="vet=go vet ./..."
+		# the repo's own test entry point wins: a root Makefile `test` target that runs this area
+		local root mk_test=""
+		root=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null || echo "$d")
+		if [ "$root" != "$d" ] && [ -f "$root/Makefile" ] && awk -v p="$(basename "$d")" '/^test:/ { t = 1; next } t && /^[^\t]/ { t = 0 } t && index($0, p) { f = 1 } END { exit !f }' "$root/Makefile"; then
+			mk_test="make -C $(printf '%s' "${d#"$root"/}" | sed 's#[^/][^/]*#..#g') test"
+		fi
+		# testcontainers needs a container runtime: without one the step is skipped, not failed
+		local needs=""
+		grep -q 'testcontainers' "$d/go.mod" 2>/dev/null && needs="?docker|podman"
+		out="$out;test$needs=${mk_test:-go test ./...}"
+		;;
 	python) out="test=python -m pytest" ;;
 	esac
 	printf '%s' "$out"
@@ -210,9 +223,10 @@ cmd_detect() {
 			es=$(env_steps_of "$d")
 			v="verify=npm run verify${es:+;$es}"; c="$v"
 		fi
-		areas=$(printf '%s' "$areas" | jq -c --arg n "$name" --arg p "$path" --arg s "$st" --arg t "$ts" \
+		local fig=false; [ -f "$d/.agents/scripts/figma.sh" ] && fig=true
+		areas=$(printf '%s' "$areas" | jq -c --arg n "$name" --arg p "$path" --arg s "$st" --arg t "$ts" --argjson fig "$fig" \
 			--arg v "$v" --arg c "$c" \
-			'. + [{name:$n, path:$p, stack:$s, verify:$v, verifyCheck:(if $c == $v then "" else $c end), testScript:(if $t == "" then null else $t end), figma:false, lintTooling:($s == "node")}]')
+			'. + [{name:$n, path:$p, stack:$s, verify:$v, verifyCheck:(if $c == $v then "" else $c end), testScript:(if $t == "" then null else $t end), figma:$fig, lintTooling:($s == "node")}]')
 	done
 
 	# migrations
@@ -240,10 +254,21 @@ cmd_detect() {
 		done
 		desc=$(first_heading "$f")
 		docs=$(printf '%s' "$docs" | jq -c --arg p "$rel" --arg a "$area" --arg d "$desc" '. + [{path:$p, area:$a, description:$d}]')
-	done < <(find "$repo" -maxdepth 3 -type f \( -iname '*architecture*.md' -o -iname '*structure*.md' -o -iname '*rules*.md' -o -iname '*conventions*.md' -o -path '*/.agents/*.md' -o -path '*/.agents/rules/*.md' \) \
+	done < <(find "$repo" -maxdepth 4 -type f \( -iname '*architecture*.md' -o -iname '*structure*.md' -o -iname '*rules*.md' -o -iname '*conventions*.md' -o -path '*/.agents/*.md' -o -path '*/.agents/rules/*.md' \) \
 		-not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/.agents/commands/*' -not -path '*/.agents/logs/*' \
-		-not -path '*/.agents/README.md' -not -path '*/.agents/features.md' -not -name '*.kit-new' | sort | head -12)
+		-not -path '*/.agents/README.md' -not -path '*/.agents/features.md' -not -name '*.kit-new' -not -path '*/.agents/*/README.md' | sort | head -16)
 	[ "$docs" != '[]' ] || say "no architecture or rules docs found. /setup-agents will offer to write a stub for each area (never without your yes)."
+
+	# an existing features.md whose area column does not use the area names
+	if [ -f "$repo/.agents/features.md" ]; then
+		local used unknown
+		used=$(awk -F'|' 'NR > 2 && /^\|/ { gsub(/ /, "", $3); if ($3 != "" && $3 != "area" && $3 !~ /^-+$/) print $3 }' "$repo/.agents/features.md" | sort -u)
+		unknown=$(for u in $used; do printf '%s' "$areas" | jq -e --arg u "$u" 'any(.[]; .name == $u)' >/dev/null || printf '%s ' "$u"; done)
+		if [ -n "$unknown" ]; then
+			questions=$(printf '%s' "$questions" | jq -c --arg u "${unknown% }" --arg a "$(printf '%s' "$areas" | jq -r '[.[].name] | join(", ")')" \
+				'. + [{area:"all", key:"features.area", question:(".agents/features.md uses the area names " + $u + ", but the areas are " + $a + ". Welcome and /feature filter by area name. Rename them in features.md (for example FE to frontend)?"), assumption:"rename in features.md after a yes; until then those features show only in the root welcome"}]')
+		fi
+	fi
 
 	# feature list candidates
 	local cand='[]'
@@ -416,7 +441,7 @@ cmd_apply() {
 	while IFS=$'\t' read -r name path; do
 		[ -n "$name" ] || continue
 		act mkdir -p "$REPO/$path/.agents/scripts"
-		act cp "$KIT/modules/figma/figma.sh" "$REPO/$path/.agents/scripts/figma.sh"
+		put "$REPO/$path/.agents/scripts/figma.sh" <"$KIT/modules/figma/figma.sh"
 		[ "$DRY" = 1 ] || chmod +x "$REPO/$path/.agents/scripts/figma.sh"
 	done < <(jq -r '.areas[] | select(.figma == true) | [.name, .path] | @tsv' "$answers")
 
@@ -650,17 +675,29 @@ ensure_js_tooling() {
 		fi
 	fi
 
+	# what `verify` already runs, as text: its npm scripts expanded, plus local script files it calls,
+	# plus the npm scripts those files name (for example a loop over "lint" "typecheck" "test")
+	local vtext="" ref names n
+	vtext=$(jq -r "$JQ_LIB"' exs(.; "verify")' "$pj")
+	names=$(jq -r '.scripts // {} | keys[]' "$pj")
+	for ref in $(printf '%s' "$vtext" | grep -oE '(\./|\.\./|\.agents/|scripts/|bin/)[A-Za-z0-9_./-]+' | sort -u); do
+		[ -f "$d/$ref" ] || continue
+		vtext="$vtext $(cat "$d/$ref")"
+		for n in $names; do
+			grep -qE "([\"' ]|npm run )$n([\"' ]|$)" "$d/$ref" && vtext="$vtext $(jq -r --arg n "$n" "$JQ_LIB"' exs(.; $n)' "$pj")"
+		done
+	done
 	tmp=$(mktemp)
 	local ts=false add_eslint=false add_prettier=false add_husky=false
 	ts_project "$d" && ts=true
 	[ "$has_eslint" = 1 ] || add_eslint=true
 	[ "$has_prettier" = 1 ] || add_prettier=true
 	{ [ "$is_owner" = 1 ] && [ "$has_husky" = 0 ]; } && add_husky=true
-	jq --arg prep "$prepare" --arg ts_name "$testscript" --argjson ts "$ts" --argjson addEslint "$add_eslint" \
+	jq --arg vtext "$vtext" --arg prep "$prepare" --arg ts_name "$testscript" --argjson ts "$ts" --argjson addEslint "$add_eslint" \
 		--argjson addPrettier "$add_prettier" --argjson addHusky "$add_husky" "$JQ_LIB"'
 		def missing($defaults; $have): $defaults | with_entries(select(.key | in($have) | not));
-		def cats: [
-			{re: "prettier|biome (format|check)|dprint", script: "format:check"},
+		def cats($p): [
+			{re: "prettier|biome (format|check)|dprint", script: (if ($p.scripts["format:check"] // "") != "" then "format:check" elif (($p.scripts.check // "") | test("prettier")) then "check" else "format:check" end)},
 			{re: "eslint|biome|oxlint|\\bxo\\b", script: "lint"},
 			{re: "tsc|vue-tsc", script: "typecheck"},
 			{re: "jest|vitest|mocha|\\bava\\b|react-scripts test|node --test|karma", script: $ts_name}];
@@ -672,11 +709,11 @@ ensure_js_tooling() {
 			then .scripts.typecheck = "tsc --noEmit" else . end)
 		| (if $addHusky then .scripts.prepare = (if (.scripts.prepare // "") == "" or .scripts.prepare == "husky" then $prep else .scripts.prepare end) else . end)
 		| . as $p
-		| .scripts.verify = (reduce cats[] as $c (($p.scripts.verify // "");
+		| .scripts.verify = (reduce cats($p)[] as $c (($p.scripts.verify // "");
 			. as $acc
 			| (if $c.script == "typecheck" then ([("typecheck", "check-types", "type-check") | select(real($p; .))] | first) // "" else $c.script end) as $sname
 			| if $sname == "" or (real($p; $sname) | not) then $acc
-			  elif (ex($p; $acc; 4) | test($c.re)) or ($acc | test("(npm run|yarn|pnpm( run)?) " + $sname + "( |&|;|$)")) then $acc
+			  elif ((ex($p; $acc; 4) + " " + (if $acc == ($p.scripts.verify // "") then $vtext else "" end)) | test($c.re)) or ($acc | test("(npm run|yarn|pnpm( run)?) " + $sname + "( |&|;|$)")) then $acc
 			  elif $acc == "" then "npm run " + $sname
 			  else $acc + " && npm run " + $sname end)
 			| if . == "" then "echo \"verify: no lint, type check or test script found in this folder\"" else . end)
@@ -687,6 +724,8 @@ ensure_js_tooling() {
 		|| { rm -f "$tmp"; die "cannot update $pj"; }
 
 	local diff_s="" diff_d=""
+	# same content, other layout: keep the file as it is, byte for byte
+	if jq -n -e --slurpfile o "$pj" --slurpfile n "$tmp" '$o == $n' >/dev/null 2>&1; then cat "$pj" >"$tmp"; fi
 	if ! cmp -s "$tmp" "$pj"; then
 		diff_s=$(jq -rn --slurpfile o "$pj" --slurpfile n "$tmp" '[$n[0].scripts | to_entries[] | select($o[0].scripts[.key] != .value) | .key as $k | (if $o[0].scripts[.key] == null then "added " elif (.value | startswith($o[0].scripts[$k])) then "extended " else "changed (was: " + $o[0].scripts[.key] + ") " end) + .key + ": " + .value + (if .key == "prepare" and $o[0].scripts[.key] then " [reason: husky must start from the git root, the old form did not install the hooks]" else "" end)] | join("; ")')
 		diff_d=$(jq -rn --slurpfile o "$pj" --slurpfile n "$tmp" '[($n[0].devDependencies // {}) | to_entries[] | select(($o[0].devDependencies // {})[.key] == null) | .key] | join(", ")')
@@ -702,7 +741,7 @@ ensure_js_tooling() {
 		rm -f "$tmp"
 	fi
 	[ "$has_eslint" = 0 ] || [ "$(jq -r '.scripts.lint // ""' "$pj")" != "" ] || suggest "$path has eslint but no lint script, so verify cannot lint. Add a lint script that fits your config (for example: eslint 'src/**/*.ts?(x)')."
-	[ "$has_prettier" = 0 ] || [ "$(jq -r '.scripts["format:check"] // ""' "$pj")" != "" ] || suggest "$path has prettier but no format:check script. Add one (prettier --check .) if you want formatting in verify."
+	[ "$has_prettier" = 0 ] || [ "$(jq -r '.scripts["format:check"] // ""' "$pj")" != "" ] || jq -e '.scripts // {} | any(.[]; test("prettier (--check|-c)"))' "$pj" >/dev/null 2>&1 || suggest "$path has prettier but no format:check script. Add one (prettier --check .) if you want formatting in verify."
 	if [ "$is_owner" = 1 ] && [ "$has_husky" = 1 ] && [ "$DRY" != 1 ]; then
 		jq -e '.scripts.prepare // "" | contains("husky")' "$pj" >/dev/null 2>&1 || say "warning: $path/package.json has a prepare script without husky. Your script was not changed. Add '$prepare' to it if you want husky installed."
 	fi
@@ -723,12 +762,61 @@ ensure_git_hook() {
 	done < <(jq -r '.areas[] | select(.stack == "node" and .lintTooling != false) | .path' "$answers")
 	[ "$found" = 0 ] || return 0
 	hooks_dir=$(git -C "$REPO" rev-parse --path-format=absolute --git-path hooks)
+	case "$hooks_dir" in */.husky/_)
+		# husky v9 owns core.hooksPath; user hooks live one level up, in .husky/
+		f="${hooks_dir%/_}/pre-commit"
+		if [ -f "$f" ]; then
+			grep -qF 'git-pre-commit.sh' "$f" || { [ "$DRY" = 1 ] && say "would add the git hook to: $(rel_of "$f")" || printf '%s\n' "$line" >>"$f"; }
+		else
+			suggest "$(rel_of "${hooks_dir%/_}") is your husky folder and has no pre-commit. To check the non-JavaScript areas on commit, create $(rel_of "$f") with this line: $line"
+		fi
+		return 0 ;;
+	esac
 	f="$hooks_dir/pre-commit"
 	if [ -f "$f" ] && ! grep -qF 'git-pre-commit.sh' "$f"; then
 		say "warning: $f exists. Add this line to it: $line"; return 0
 	fi
 	printf '#!/usr/bin/env bash\n%s\n' "$line" | put "$f"
 	[ "$DRY" = 1 ] || chmod +x "$f"
+}
+
+# ---------- adopt ----------
+
+# For a repo whose .agents/ files are older than the kit, or edited: list each *.kit-new with the size
+# of the difference. With file names (or --all), take the kit's version: the original is kept as
+# <file>.pre-kit, never deleted. Without --yes it only prints what it would do.
+cmd_adopt() {
+	REPO=$(abs_repo "${1:-}"); shift || true
+	local all=0 yes=0 files=() f o n
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--all) all=1; shift ;;
+		--yes) yes=1; shift ;;
+		-*) die "unknown option: $1" ;;
+		*) files+=("$1"); shift ;;
+		esac
+	done
+	if [ "$all" = 0 ] && [ "${#files[@]}" = 0 ]; then
+		say "Files where your version and the kit's differ (lines changed):"
+		while IFS= read -r f; do
+			o="${f%.kit-new}"
+			n=$(diff "$o" "$f" 2>/dev/null | grep -c '^[<>]' || true)
+			say "  $(rel_of "$o")  $n  (diff: diff '$(rel_of "$o")' '$(rel_of "$f")')"
+		done < <(find "$REPO" -name '*.kit-new' -not -path '*/node_modules/*' -not -path '*/.git/*' | sort)
+		say "Take the kit's version: install.sh adopt <repo> <file>... --yes, or --all --yes. Your version is kept as <file>.pre-kit."
+		return 0
+	fi
+	[ "$all" = 0 ] || while IFS= read -r f; do files+=("$(rel_of "${f%.kit-new}")"); done < <(find "$REPO" -name '*.kit-new' -not -path '*/node_modules/*' -not -path '*/.git/*' | sort)
+	for o in "${files[@]}"; do
+		o="${o#"$REPO"/}"; o="${o%.kit-new}"
+		[ -f "$REPO/$o.kit-new" ] || { say "skip $o: no $o.kit-new"; continue; }
+		if [ "$yes" = 0 ]; then say "would take the kit's $o (yours kept as $o.pre-kit)"; continue; fi
+		cp -p "$REPO/$o" "$REPO/$o.pre-kit"
+		cat "$REPO/$o.kit-new" >"$REPO/$o"; rm -f "$REPO/$o.kit-new"
+		manifest_set "$REPO/$o"
+		say "took the kit's $o. Yours is in $o.pre-kit"
+	done
+	[ "$yes" = 1 ] || say "Nothing changed. Add --yes to do it."
 }
 
 # ---------- update / doctor ----------
@@ -773,13 +861,23 @@ cmd_doctor() {
 					say "NOTE $jname: your husky pre-commit does not run verify. It is yours and was left as it is. Add: npm run verify"
 				fi
 			else
-				check "$jname: a husky pre-commit exists" false
+				if jq -e '.areas[] | select(.name == "'"$jname"'") | .huskyOwnedByRepo == true' "$A/answers.json" >/dev/null 2>&1 || [ -d "$repo/$jpath/.husky" ]; then
+					say "NOTE $jname: your husky folder has no pre-commit, so commits are not verified. Add one that runs: npm run verify"
+				else
+					check "$jname: a husky pre-commit exists" false
+				fi
 			fi
 			check "$jname: husky is active (npm install ran)" bash -c "git -C '$repo' config core.hooksPath | grep -q husky"
 		done < <(jq -r '.areas[] | select(.stack == "node" and .lintTooling != false) | [.name, .path] | @tsv' "$A/answers.json")
 	fi
 	if [ -f "$A/answers.json" ] && [ "$(jq '[.areas[] | select(.stack != "node" or .lintTooling == false) | select((.verify // "") != "")] | length > 0' "$A/answers.json")" = true ]; then
-		check "git pre-commit runs the kit hook for non-husky areas" bash -c "cd '$repo' && grep -rqF git-pre-commit.sh \$(git rev-parse --git-path hooks)/pre-commit */.husky/pre-commit .husky/pre-commit 2>/dev/null"
+		if (cd "$repo" && grep -rqF git-pre-commit.sh "$(git rev-parse --git-path hooks)/pre-commit" */.husky/pre-commit .husky/pre-commit 2>/dev/null); then
+			say "PASS git pre-commit runs the kit hook for non-husky areas"
+		elif git -C "$repo" config core.hooksPath 2>/dev/null | grep -q husky; then
+			say "NOTE the git hooks are yours (husky). Non-JavaScript areas are not verified on commit until your pre-commit runs .agents/hooks/git-pre-commit.sh"
+		else
+			check "git pre-commit runs the kit hook for non-husky areas" false
+		fi
 	fi
 	check "context guard limit is set (CONTEXT_LIMIT in config.env)" bash -c ". '$A/scripts/lib/config.sh'; [ -n \"\${CONTEXT_LIMIT:-}\" ]"
 	local pending; pending=$(find "$repo" -name '*.kit-new' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | wc -l | tr -d ' ')
@@ -814,6 +912,7 @@ detect) cmd_detect "$@" ;;
 apply) cmd_apply "$@" ;;
 update) cmd_update "$@" ;;
 doctor) cmd_doctor "$@" ;;
+adopt) cmd_adopt "$@" ;;
 -h | --help) usage 0 ;;
 *) usage ;;
 esac

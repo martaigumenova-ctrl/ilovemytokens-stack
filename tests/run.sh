@@ -222,6 +222,50 @@ expect "env: CI=1 selects the ci profile" bash -c 'CI=1 .agents/scripts/verify.s
 expect "env: a set variable runs the step" bash -c 'NO_SUCH_VAR_XYZ=1 .agents/scripts/verify.sh "$0" | grep -q "PASS .*:db"' "$a"
 cd "$R"
 
+# a hand-built setup that predates the kit (like ConfigHub): keep it, then adopt on request
+P="$T/prekit"; mkdir -p "$P/web/.agents/scripts" "$P/web/.husky/_" "$P/api" "$P/.agents/scripts" && cd "$P"
+git init -q . && git config user.email t@t && git config user.name Tester
+printf '#!/usr/bin/env bash\n# runs: format lint typecheck test\nfor s in "format" "lint" "typecheck" "test"; do npm run --silent "$s"; done\n' >web/.agents/scripts/verify.sh
+echo '#!/bin/sh' >web/.agents/scripts/figma.sh
+cat >web/package.json <<'JSON'
+{"name":"w","scripts":{"lint":"eslint","typecheck":"tsc --noEmit","test":"vitest run","format":"prettier --write .","check":"prettier --check .","verify":".agents/scripts/verify.sh","prepare":"cd .. && husky web/.husky"},
+ "devDependencies":{"eslint":"^9","prettier":"^3","husky":"^9","vitest":"^2","typescript":"^5"}}
+JSON
+echo '{}' >web/tsconfig.json
+printf 'module x\n\nrequire github.com/testcontainers/testcontainers-go v0.30.0\n' >api/go.mod
+printf 'test:\n\tcd api && go test ./...\n' >Makefile
+printf '#!/usr/bin/env bash\necho old welcome\n' >.agents/scripts/welcome.sh
+printf '| key | area | summary | entry files | docs |\n|---|---|---|---|---|\n| `home` | FE | Home | `web/` | |\n' >.agents/features.md
+git add -A && git commit -qm init
+git config core.hooksPath web/.husky/_
+cp web/package.json pk.orig
+"$KIT/install.sh" detect "$P" >/dev/null
+jq '.contextGuard.limit = 1000' .agents/answers.json >a.tmp && mv a.tmp .agents/answers.json
+expect "prekit: an existing figma script turns the module on" jq -e '.areas[] | select(.name == "web") | .figma == true' .agents/answers.json
+expect "prekit: a Makefile test target is the Go test step" jq -e '.areas[] | select(.name == "api") | .verify | contains("=make -C .. test")' .agents/answers.json
+expect "prekit: testcontainers marks the step as needing a container runtime" jq -e '.areas[] | select(.name == "api") | .verify | contains("test?docker|podman=")' .agents/answers.json
+expect "prekit: unknown area names in features.md become a question" jq -e '.questions | any(.key == "features.area")' .agents/answers.json
+out=$("$KIT/install.sh" apply "$P" 2>&1)
+expect "prekit: verify that calls a local script is not extended with duplicates" cmp -s pk.orig web/package.json
+expect "prekit: the old welcome is kept" grep -q 'old welcome' .agents/scripts/welcome.sh
+expect "prekit: the kit's welcome waits as .kit-new" test -f .agents/scripts/welcome.sh.kit-new
+expect "prekit: the existing figma script is kept" bash -c '[ "$(cat web/.agents/scripts/figma.sh)" = "#!/bin/sh" ]'
+expect "prekit: husky's _ folder is never written to" bash -c '! test -e web/.husky/_/pre-commit'
+expect "prekit: a pre-commit for the Go area is suggested at the husky folder" bash -c 'printf "%s" "$0" | grep -q "create web/.husky/pre-commit"' "$out"
+expect "prekit: adopt lists the differences" bash -c '"$0" adopt "$1" | grep -q "welcome.sh"' "$KIT/install.sh" "$P"
+expect "prekit: adopt without --yes changes nothing" bash -c '"$0" adopt "$1" --all >/dev/null && grep -q "old welcome" .agents/scripts/welcome.sh' "$KIT/install.sh" "$P"
+"$KIT/install.sh" adopt "$P" .agents/scripts/welcome.sh --yes >/dev/null
+expect "prekit: adopt takes the kit's version" bash -c '! grep -q "old welcome" .agents/scripts/welcome.sh && ! test -e .agents/scripts/welcome.sh.kit-new'
+expect "prekit: adopt keeps yours as .pre-kit" grep -q 'old welcome' .agents/scripts/welcome.sh.pre-kit
+"$KIT/install.sh" apply "$P" >/dev/null 2>&1
+expect "prekit: an adopted file updates silently afterwards" bash -c '! test -e .agents/scripts/welcome.sh.kit-new'
+git add -A && git commit -qm tooling
+echo x >api/.kiro-test; rm api/.kiro-test; mkdir -p api/.claude && echo '{}' >api/.claude/settings.json
+expect "prekit: a change in agent tooling files does not trigger verify" bash -c '[ -z "$(.agents/scripts/verify.sh --changed)" ]'
+stub=$(mktemp -d); printf '#!/bin/sh\nexit 0\n' >"$stub/go"; chmod +x "$stub/go"
+expect "prekit: a container step is skipped, with the reason, when no runtime answers" bash -c 'PATH="$0:/usr/bin:/bin" .agents/scripts/verify.sh api 2>&1 | grep -q "SKIP api:test (needs: docker|podman"' "$stub"
+cd "$R"
+
 # a branch with more than 40 commits ahead of its base must not trip pipefail (SIGPIPE from head)
 G="$T/long"; mkdir -p "$G" && cd "$G"
 git init -q -b main . && git config user.email t@t && git config user.name Tester
